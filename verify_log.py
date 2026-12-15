@@ -1,30 +1,17 @@
-"""
-Проверка целостности журнала событий (F6)
-"""
+
 import json
-import hashlib
 import os
 
-LOG_FILE = "logs/events.jsonl"
+from logger import LOG_FILE, INITIAL_HASH, calculate_hash
 
 
-def calculate_hash(event, previous_hash):
-    event_string = json.dumps(
-        event,
-        ensure_ascii=False,
-        sort_keys=True
-    )
-    return hashlib.sha256(
-        (previous_hash + event_string).encode("utf-8")
-    ).hexdigest()
-
-
-def verify_log():
+def verify():
     if not os.path.exists(LOG_FILE):
-        print("❌ Журнал пока не создан.")
-        return False
+        print("Журнал отсутствует.")
+        return True
 
-    previous_hash = "0" * 64
+    previous_hash = INITIAL_HASH
+    count = 0
 
     try:
         with open(LOG_FILE, "r", encoding="utf-8") as file:
@@ -34,28 +21,31 @@ def verify_log():
 
                 event = json.loads(line)
 
-                if "hash" not in event:
-                    print(f"❌ Отсутствует хэш в записи {line_number}")
+                if not isinstance(event, dict):
+                    print(f"Ошибка: строка {line_number} не является объектом.")
                     return False
 
-                current_hash = event.pop("hash")
-                expected_hash = calculate_hash(event, previous_hash)
-
-                if current_hash != expected_hash:
-                    print(f"🚨 ЖУРНАЛ ПОВРЕЖДЁН!")
-                    print(f"   Ошибка в записи {line_number}")
+                if event.get("prev_hash") != previous_hash:
+                    print(f"Ошибка цепочки в строке {line_number}.")
                     return False
 
-                previous_hash = current_hash
+                expected_hash = calculate_hash(event)
 
-        print("✅ Журнал не повреждён.")
-        print(f"✅ Все записи успешно проверены.")
+                if event.get("hash") != expected_hash:
+                    print(f"Неверный хэш в строке {line_number}.")
+                    return False
+
+                previous_hash = event["hash"]
+                count += 1
+
+        print(f"Проверка успешна. Событий: {count}")
+        print("Целостность хэш-цепочки подтверждена.")
         return True
 
-    except (OSError, json.JSONDecodeError, KeyError) as error:
-        print(f"❌ Ошибка проверки журнала: {error}")
+    except Exception as error:
+        print(f"Ошибка проверки журнала: {error}")
         return False
 
 
 if __name__ == "__main__":
-    verify_log()
+    verify()
