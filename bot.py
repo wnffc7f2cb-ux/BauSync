@@ -38,8 +38,9 @@ from requests import (
 )
 
 from logger import write_log
-from knowledge_base import find_answer
-from config import ADMIN_ID
+from knowledge_base import find_answer, FAQ, classify
+from ai_assistant import ask_ai
+from config import ADMIN_ID, RISKY_KEYWORDS
 
 
 # =========================================================
@@ -706,13 +707,12 @@ async def request_time(message: Message, state: FSMContext):
         # Преподаватель получает заявку, если у него есть Telegram ID.
         teacher_notified = await notify_teacher_about_request(request)
 
-        try:
-            write_log(
-                "Заявка",
-                f"Создана заявка {request.request_id}"
-            )
-        except Exception:
-            logging.exception("Не удалось записать событие в журнал.")
+        write_log(
+            "Заявка",
+            "Заявка сохранена; уведомление администратору отправлено"
+            if admin_notified else
+            "Заявка сохранена; уведомление администратору не доставлено"
+        )
 
         if admin_notified:
             result = (
@@ -788,6 +788,11 @@ async def approve_request(callback: CallbackQuery):
     if not success:
         await callback.answer("⚠️ Не удалось изменить заявку.", show_alert=True)
         return
+
+    write_log(
+        "Решение преподавателя",
+        "Заявка подтверждена уполномоченным пользователем"
+    )
 
     student_id = request.get("student_telegram_id")
 
@@ -868,6 +873,11 @@ async def reject_request_finish(message: Message, state: FSMContext):
         await message.answer("⚠️ Не удалось полностью сохранить решение.")
         await state.clear()
         return
+
+    write_log(
+        "Решение преподавателя",
+        "Заявка отклонена; решение и комментарий сохранены"
+    )
 
     student_id = request.get("student_telegram_id")
 
@@ -981,6 +991,11 @@ async def proposal_comment(message: Message, state: FSMContext):
         await message.answer("⚠️ Не удалось сохранить предложение.")
         return
 
+    write_log(
+        "Предложение времени",
+        "Преподаватель предложил студенту другое время"
+    )
+
     student_id = request.get("student_telegram_id")
     delivered = False
 
@@ -1055,6 +1070,11 @@ async def accept_student_proposal(callback: CallbackQuery):
         )
         return
 
+    write_log(
+        "Ответ студента",
+        "Студент принял предложенное время"
+    )
+
     await callback.message.edit_reply_markup(reply_markup=None)
 
     await callback.message.answer(
@@ -1087,6 +1107,11 @@ async def decline_student_proposal(callback: CallbackQuery):
     if not success:
         await callback.answer("⚠️ Не удалось изменить заявку.", show_alert=True)
         return
+
+    write_log(
+        "Ответ студента",
+        "Студент отказался от предложенного времени"
+    )
 
     await callback.message.edit_reply_markup(reply_markup=None)
 
@@ -1388,6 +1413,13 @@ async def complaint_finish(message: Message, state: FSMContext):
         "Обращение студента"
     )
 
+    write_log(
+        "Обращение",
+        "Обращение передано администратору"
+        if sent else
+        "Не удалось передать обращение администратору"
+    )
+
     await state.clear()
 
     if sent:
@@ -1421,7 +1453,11 @@ async def question_start(message: Message):
 
 
 @dp.message(F.text)
-async def answer_question(message: Message):
+async def answer_question(message: Message, state: FSMContext):
+    # Не перехватываем сообщения, относящиеся к активному диалогу FSM.
+    if await state.get_state():
+        return
+
     text = message.text.strip()
 
     if text.startswith("/"):
@@ -1457,6 +1493,75 @@ async def answer_question(message: Message):
 
         return
 
+    # Проверяем рискованные просьбы до обращения к нейросети.
+    lowered_text = text.casefold()
+    risky = any(
+        keyword.casefold() in lowered_text
+        for keyword in RISKY_KEYWORDS
+    )
+
+    if risky:
+        sent = await notify_admin_about_message(
+            message.from_user.id,
+            text,
+            "Сообщение требует проверки"
+        )
+
+        write_log(
+            "Безопасность",
+            "Рискованная просьба остановлена до обращения к ИИ; "
+            + ("администратор уведомлён" if sent
+               else "уведомление администратору не доставлено")
+        )
+
+        await message.answer(
+            "⚠️ Это сообщение не будет обработано нейросетью. "
+            "Если вопрос связан с работой BauSync, "
+            "обратись к администратору.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    # Определяем категорию сообщения.
+    category = classify(text)
+
+    # Жалобы направляем человеку, не передавая их нейросети.
+    if category == "жалоба":
+        sent = await notify_admin_about_message(
+            message.from_user.id,
+            text,
+            "Обращение студента"
+        )
+
+        write_log(
+            "Обращение",
+            "Сообщение классифицировано как жалоба; "
+            + ("передано администратору" if sent
+               else "не удалось передать администратору")
+        )
+
+        if sent:
+            await message.answer(
+                "📩 Твоё обращение передано администратору BauSync.",
+                reply_markup=main_keyboard
+            )
+        else:
+            await message.answer(
+                "⚠️ Не удалось передать обращение. Попробуй позже.",
+                reply_markup=main_keyboard
+            )
+        return
+
+    # Если студент хочет записаться, направляем его к форме заявки.
+    if category == "заявка":
+        await message.answer(
+            "📝 Чтобы оставить заявку на консультацию, "
+            "нажми кнопку «Записаться на консультацию» "
+            "в главном меню.",
+            reply_markup=main_keyboard
+        )
+        return
+
     # Ищем ответ в базе знаний.
     try:
         answer, score = find_answer(text)
@@ -1474,7 +1579,25 @@ async def answer_question(message: Message):
         )
         return
 
-    # Если ответа нет — отправляем вопрос администратору.
+    # Если FAQ не помог, пробуем локальную нейросеть Ollama.
+    ai_answer = await ask_ai(text, FAQ)
+
+    if ai_answer:
+        await message.answer(
+            "🤖 <b>ОТВЕТ BAUSYNC</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"{escape(ai_answer)}\n\n"
+            "✨ Если ответ не помог, обратись к администратору.",
+            reply_markup=main_keyboard
+        )
+        return
+
+    # Если нейросеть недоступна — передаём вопрос человеку.
+    write_log(
+        "AI fallback",
+        "Ollama недоступна или не вернула ответ; вопрос передан администратору"
+    )
+
     sent = await notify_admin_about_message(
         message.from_user.id,
         text,
@@ -1484,7 +1607,7 @@ async def answer_question(message: Message):
     if sent:
         await message.answer(
             "🔔 <b>ВОПРОС ПЕРЕДАН АДМИНИСТРАТОРУ</b>\n\n"
-            "📩 Я не нашёл точный ответ в базе знаний.\n"
+            "📩 Сейчас я не смог подготовить ответ. "
             "Администратор получил твоё сообщение.\n\n"
             "✨ Спасибо за обращение!",
             reply_markup=main_keyboard
@@ -1509,35 +1632,69 @@ async def report_command(message: Message):
         )
         return
 
+    from collections import Counter
+    from logger import LOG_FILE
+    from verify_log import verify
+
     try:
-        requests = load_requests()
+        if not os.path.exists(LOG_FILE):
+            await message.answer("📊 Журнал событий пока пуст.")
+            return
 
-        total = len(requests)
+        categories = Counter()
+        results = Counter()
+        total = 0
+        damaged = 0
 
-        waiting = sum(
-            1 for request in requests
-            if request.get("status") == "Ожидает подтверждения"
-        )
+        with open(LOG_FILE, "r", encoding="utf-8") as file:
+            for line in file:
+                if not line.strip():
+                    continue
 
-        approved = sum(
-            1 for request in requests
-            if "Подтверждена" in str(request.get("status", ""))
-        )
+                try:
+                    event = json.loads(line)
 
-        rejected = sum(
-            1 for request in requests
-            if "Отклонена" in str(request.get("status", ""))
-        )
+                    if not isinstance(event, dict):
+                        damaged += 1
+                        continue
+
+                    categories[str(event.get("category", "Не указана"))] += 1
+                    results[str(event.get("result", "Не указан"))] += 1
+                    total += 1
+
+                except (json.JSONDecodeError, ValueError):
+                    damaged += 1
+
+        # Проверяем не только количество событий, но и SHA-256 цепочку.
+        chain_valid = verify()
+
+        if chain_valid:
+            integrity_text = "Подтверждена"
+        else:
+            integrity_text = "НАРУШЕНА"
+
+        category_text = "\n".join(
+            f"• {html.escape(name)}: {count}"
+            for name, count in categories.most_common()
+        ) or "Нет данных"
+
+        result_text = "\n".join(
+            f"• {html.escape(name)}: {count}"
+            for name, count in results.most_common()
+        ) or "Нет данных"
 
         await message.answer(
-            "📊 <b>СТАТИСТИКА BAUSYNC</b>\n"
+            "📊 <b>ОТЧЁТ BAUSYNC</b>\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            f"📋 <b>Всего заявок:</b> {total}\n\n"
-            f"⏳ <b>Ожидают подтверждения:</b> {waiting}\n"
-            f"✅ <b>Подтверждены:</b> {approved}\n"
-            f"❌ <b>Отклонены:</b> {rejected}\n\n"
+            f"📋 <b>Всего событий:</b> {total}\n"
+            f"⚠️ <b>Повреждённых строк:</b> {damaged}\n"
+            f"🔐 <b>Целостность SHA-256:</b> {integrity_text}\n\n"
+            "<b>События по категориям:</b>\n"
+            f"{category_text}\n\n"
+            "<b>Результаты событий:</b>\n"
+            f"{result_text}\n\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "🎓 <i>Отчёт сформирован автоматически.</i>"
+            "<i>Данные получены из журнала событий.</i>"
         )
 
     except Exception:
@@ -1548,7 +1705,6 @@ async def report_command(message: Message):
         )
 
 
-# =========================================================
 # 🚀 ЗАПУСК BAUSYNC
 # =========================================================
 
