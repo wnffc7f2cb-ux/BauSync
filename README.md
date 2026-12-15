@@ -81,7 +81,7 @@ pip install aiogram Pillow
 BOT_TOKEN=ваш_токен_от_BotFather
 ```
 
-В файле `config.py` укажите `ADMIN_ID` — ваш Telegram ID (узнать: написать боту @userinfobot).
+Перед запуском задайте переменную окружения `ADMIN_ID` — ваш Telegram ID.
 
 ## ▶️ Запуск
 

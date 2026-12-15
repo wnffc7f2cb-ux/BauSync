@@ -1,8 +1,14 @@
 .DS_Store
 __pycache__/
 *.pyc
+*.pyo
+.venv/
+venv/
+.idea/
+.env
+*.env
 data/
 logs/
-.env
-.venv/
+logs/*.csv
 teachers.json
+assets/*.png
